@@ -178,10 +178,14 @@ jobs:
           if [ "${{ inputs.auto_login }}" = "true" ]; then
             EXTRA_ARGS+=(--auto-login)
           fi
+          # macOS ships bash 3.2, where expanding an EMPTY array under `set -u`
+          # aborts with "EXTRA_ARGS[@]: unbound variable" (bash >= 4.4 does not).
+          # The ${arr[@]+...} guard expands to nothing when the array is empty and
+          # to the quoted expansion when it holds entries, on both bash versions.
           python3 tools/ci_userdata.py seed \
             --data-gib "${DATA_GIB:-120}" \
             --data-user "${{ inputs.data_user }}" \
-            "${EXTRA_ARGS[@]}" \
+            ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
             --volume-uuid "A7B710F0-8650-4D27-9A01-26C5035F0001" \
             --data-seed-max-bytes 0
       - name: Collect seed evidence
