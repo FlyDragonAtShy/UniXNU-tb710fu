@@ -1,0 +1,188 @@
+# TB710FU: cloud flash-kit builder (fork-local).
+#
+# HONEST SCOPE — read before using:
+#   The upstream project publishes BUILD BLOCKS, not a flashable image. There is
+#   no [bootimg] section in board.toml, no device-tree source, no package.sh,
+#   and no published boot carrier. The author assembles the final boot.img
+#   locally from a hardware-verified carrier + private AVB key. That last step
+#   is not reproducible from public information.
+#
+#   This workflow automates everything that IS reproducible in the cloud, in
+#   one click, using the repository's OWN already-proven CI scripts:
+#     - calls macos-userdata.yml to produce data.dbr (bound to this device's
+#       UNIXNU_UNIQUE_CHIP_ID secret) and, optionally, userdata-root.img;
+#     - calls uefi-ufs.yml for the UFS firmware FD;
+#     - downloads the hardware-verified v55 trustcache + GPU addon;
+#     - bundles everything + the author's repack script + a SHA256 manifest
+#       into one artifact.
+#   Assembly into an UNSIGNED `fastboot boot` image still needs a boot carrier
+#   whose embedded FD matches; see kit/README_ASSEMBLY.txt in the artifact.
+
+name: TB710FU build flash kit (cloud)
+
+on:
+  workflow_dispatch:
+    inputs:
+      data_user:
+        description: macOS admin NAME:PASSWORD baked into the Data seed
+        required: true
+        default: "Aimer:1234"
+      device_ref:
+        description: Device repo ref (main = baseline, dev = latest verified)
+        required: true
+        default: main
+      build_root_image:
+        description: Also build userdata-root.img (16.4 GiB, slow)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: tb710fu-flash-kit-${{ github.ref }}-${{ inputs.device_ref }}
+  cancel-in-progress: false
+
+jobs:
+  blocks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Validate chip id secret
+        env:
+          SEED: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${SEED:-}" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            echo "::error::Set repository secret UNIXNU_UNIQUE_CHIP_ID to the 8-hex platform seed from the tablet (adb shell cat /sys/devices/soc0/serial_number)."
+            exit 1
+          fi
+          echo "chip id OK: $SEED"
+
+      - name: Install GitHub CLI
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gh >/dev/null
+          gh --version
+
+      # Trigger the repository's already-proven workflows and wait for them.
+      # This avoids reimplementing any build logic and stays in sync upstream.
+      - name: Build Data seed (and optional root image)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DATA_USER: ${{ inputs.data_user }}
+          ROOT: ${{ inputs.build_root_image }}
+          CHIP: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          set -euo pipefail
+          fields=(
+            -f unique_chip_id="$CHIP"
+            -f data_user="$DATA_USER"
+            -f auto_login=true
+            -f build_data_seed=true
+            -f build_root_image="$ROOT"
+            -f upload_root_image="$ROOT"
+            -f data_gib=120
+          )
+          gh api repos/"$GH_REPO"/actions/workflows/macos-userdata.yml/dispatches \
+            -X POST \
+            -f ref="${{ inputs.device_ref }}" "${fields[@]}" >/dev/null
+          # Wait for the newest run of that workflow to finish.
+          run_id=$(gh api repos/"$GH_REPO"/actions/workflows/macos-userdata.yml/runs \
+            --jq '.workflow_runs[0].id')
+          echo "userdata run: $run_id"
+          gh run watch "$run_id" --repo "$GH_REPO" --interval 30 --exit-status
+          mkdir -p kit/seed kit/boot-shims
+          gh run download "$run_id" --repo "$GH_REPO" --dir kit/seed
+          echo "USERDATA_RUN=$run_id" >> "$GITHUB_ENV"
+
+      - name: Build UFS firmware FD
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api repos/"$GH_REPO"/actions/workflows/uefi-ufs.yml/dispatches \
+            -X POST -f ref="${{ inputs.device_ref }}" >/dev/null
+          run_id=$(gh api repos/"$GH_REPO"/actions/workflows/uefi-ufs.yml/runs \
+            --jq '.workflow_runs[0].id')
+          echo "uefi-ufs run: $run_id"
+          gh run watch "$run_id" --repo "$GH_REPO" --interval 30 --exit-status
+          mkdir -p kit/uefi
+          gh run download "$run_id" --repo "$GH_REPO" --dir kit/uefi
+          echo "UFS_RUN=$run_id" >> "$GITHUB_ENV"
+
+      - name: Build macOS kernel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api repos/"$GH_REPO"/actions/workflows/macos-kernel.yml/dispatches \
+            -X POST -f ref="${{ inputs.device_ref }}" -f stage=prelink >/dev/null
+          run_id=$(gh api repos/"$GH_REPO"/actions/workflows/macos-kernel.yml/runs \
+            --jq '.workflow_runs[0].id')
+          echo "kernel run: $run_id"
+          gh run watch "$run_id" --repo "$GH_REPO" --interval 30 --exit-status
+          mkdir -p kit/kernel
+          gh run download "$run_id" --repo "$GH_REPO" --dir kit/kernel
+          echo "KERNEL_RUN=$run_id" >> "$GITHUB_ENV"
+
+      - name: Fetch verified GPU addon + trustcache
+        run: |
+          set -euo pipefail
+          mkdir -p kit/verified
+          base="https://raw.githubusercontent.com/limingerf/UniXNU-tb710fu/main/assets/verified"
+          for f in v55-nativemetal-touch-wifi-bt.gpuaddon v55-nativemetal-touch-wifi.trustcache SHA256SUMS.txt; do
+            curl -fsSL --retry 3 "$base/$f" -o "kit/verified/$f"
+          done
+          (cd kit/verified && shasum -a 256 -c SHA256SUMS.txt)
+
+      - name: Add assembly helper and manifest
+        run: |
+          set -euo pipefail
+          cp tools/repack_handoff_boot.py kit/scripts_repack_handoff_boot.py 2>/dev/null || \
+            curl -fsSL -o kit/scripts_repack_handoff_boot.py \
+            https://raw.githubusercontent.com/limingerf/UniXNU-tb710fu/main/tools/repack_handoff_boot.py
+          cat > kit/README_ASSEMBLY.txt <<'EOF'
+          HOW TO GET A BOOTABLE IMAGE FROM THIS KIT
+          ========================================
+
+          This kit contains every PUBLIC build block for TB710FU macOS 27:
+            seed/     data.dbr (this device's chip id), optional userdata-root.img,
+                      boot shims
+            uefi/     SILICIUM_UEFI.fd (UFS firmware volume)
+            verified/ hardware-verified v55 GPU addon + trustcache
+
+          What it does NOT contain, and cannot be reproduced publicly:
+            - a boot carrier with a matching embedded FD
+            - the AVB signing key / vbmeta for persistent flashing
+
+          To boot once for testing (unlocked bootloader):
+            1. Extract the stock boot.img from YOUR device and identify a carrier
+               whose embedded FD matches the author's verified baseline. The
+               helper scripts_repack_handoff_boot.py documents the exact format;
+               its --source-sha256 and --source-fd-sha256 values are device-
+               specific and must be supplied by whoever holds that carrier.
+            2. fastboot boot  <the resulting unsigned image>
+
+          Persistent flashing (flash boot_b) additionally needs an AVB-signed
+          image and matching vbmeta.img, which are NOT in this kit.
+
+          DO NOT flash any of these files directly to a partition you have not
+          backed up.槽 a / boot_a / vendor_boot_a must be kept as the Android
+          rollback path.
+          EOF
+          (cd kit && find . -type f -print0 | sort -z | xargs -0 shasum -a 256 > SHA256SUMS.txt)
+          echo "Kit contents:"; find kit -type f | sort
+
+      - name: Upload flash kit
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-flash-kit-${{ github.run_id }}
+          retention-days: 3
+          if-no-files-found: error
+          path: kit/
