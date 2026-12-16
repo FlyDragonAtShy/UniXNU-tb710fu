@@ -1,0 +1,49 @@
+Subject: [TB710FU tests] Measure NativeMetal submission and process CPU time on the PL190 composition fixture
+
+--- a/tests/tb710fu-metal-composition.m
++++ b/tests/tb710fu-metal-composition.m
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Run with DRIVER MODE [NEW_OUTPUT_FILE]. With an output file, render one
+-// seeded pass for a byte comparison. Otherwise time 242 repeat submissions.
++// seeded pass for a byte comparison. Otherwise time 362 submissions.
++// The first timing field is submission in ns. Ignore frames 0 through 41.
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
+ #import <IOSurface/IOSurface.h>
+@@ -8,6 +9,12 @@
+ #import <objc/runtime.h>
+ #include <dlfcn.h>
+ #include <time.h>
++#include <sys/resource.h>
++static uint64_t cpu_us(void) {
++    struct rusage r;
++    if (getrusage(RUSAGE_SELF, &r)) abort();
++    return (r.ru_utime.tv_sec+r.ru_stime.tv_sec)*1000000ULL+r.ru_utime.tv_usec+r.ru_stime.tv_usec;
++}
+ static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
+ 
+ @interface NSObject (NativePort)
+@@ -87,7 +94,9 @@
+     for (NSUInteger i=0; i<w*h; ++i)
+         seed[i] = verify ? (0xff000000u | ((i*2654435761u) & 0xffffffu)) : 0u;
+     if (IOSurfaceUnlock(surf, 0, NULL)) return 21;
+-    for (int trial=0; trial<(verify ? 1 : 242); ++trial) { @autoreleasepool {
++    uint64_t cpu0 = cpu_us();
++    for (int trial=0; trial<(verify ? 1 : 362); ++trial) { @autoreleasepool {
++        if (trial == 42) cpu0 = cpu_us();
+         uint64_t t0 = now_ns();
+         id<MTLCommandBuffer> cb = [q commandBuffer];
+         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+@@ -120,9 +129,10 @@
+         uint64_t t2 = now_ns();
+         [cb waitUntilCompleted];
+         uint64_t t3 = now_ns();
+-        printf("frame %d %llu %llu %llu %llu\n",trial,t1-t0,t2-t1,t3-t2,t3-t0);
++        printf("frame %d %.0f %llu %llu %llu %llu\n",trial,(cb.kernelEndTime-cb.kernelStartTime)*1e9,t1-t0,t2-t1,t3-t2,t3-t0);
+         if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"command %@",cb.error); return 13; }
+     }}
++    if (!verify) printf("cpu_us %llu\n", cpu_us() - cpu0);
+     if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL)) return 22;
+     uint32_t *pixels = IOSurfaceGetBaseAddress(surf);
+     unsigned touched = 0;

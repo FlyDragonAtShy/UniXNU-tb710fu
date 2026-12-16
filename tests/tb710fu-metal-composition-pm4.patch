@@ -1,0 +1,99 @@
+Subject: [TB710FU tests] Exercise GMEM and fallback after the PL186 PM4 test patch
+
+Origin-Commit: breezeczz/UniXNU-caihong@cc0a82ec2bb4796e007ac712348a45fdab13546a
+Upstream-Ref: UniXNU/NativeMetal@aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9
+
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -1072,6 +1072,91 @@
+         check(NM_ADRENO740_CHIP_ID,false,true,true,false);
+         check(NM_ADRENO750_CHIP_ID,false,true,true,false,true);
+         puts("PL186 raster order checks passed");
++    }
++    // PL190: test the actual emitted mode with a large linear color target.
++    {
++        auto check_route = [&](uint32_t chip, uint32_t width, uint32_t draws, uint32_t barriers,
++                               uint32_t vertices, bool load, bool alias, bool ib2, bool general,
++                               bool expect_gmem) {
++            auto target = rp;
++            target.render_mode = NM_RENDER_MODE_GMEM;
++            target.has_depth_stencil = 0;
++            target.depth_stencil = {};
++            target.render_width = target.colors[0].width = 3200;
++            target.render_height = target.colors[0].height = 2000;
++            target.colors[0].stride_bytes = 12800;
++            target.colors[0].size_bytes = target.colors[0].array_pitch_bytes = 25600000;
++            target.colors[0].load_action = load ? NM_LOAD_ACTION_LOAD : NM_LOAD_ACTION_CLEAR;
++            auto resources = ress;
++            target.colors[0].va = 0x00000001A2000000ULL;
++            resources[0] = make_res(60, NM_RES_TEXTURE_2D, target.colors[0].va, 25600000, as_gen,
++                                    NM_FMT_BGRA8_UNORM, 3200, 2000, 12800);
++            auto begin = cmds[0];
++            begin.resource_count = 1;
++            begin.payload_offset = push_pod(target).first;
++            if (alias) begin.inline_args[2] |= NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK;
++            auto read = cmds[1];
++            auto read_pso = pso;
++            read_pso.fs_flags |= 1u << 8;
++            read.payload_offset = push_pod(read_pso).first;
++            auto draw = cmds[11];
++            assert(draw.opcode == NM_CMD_DRAW_PRIMITIVES);
++            draw.inline_args[1] = uint64_t(vertices) << 32;
++            draw.inline_args[2] = 1;
++            auto rect = vp;
++            rect.width = 3200;
++            rect.height = 2000;
++            rect.scissor_w = width;
++            rect.scissor_h = 300;
++            rect.viewport_count = 1;
++            auto scissor = cmds[2];
++            std::vector<NmCommandRecord> list{begin, cmds[1]};
++            for (uint32_t j = 0; j < draws; ++j) {
++                const bool fetch = (j+1)*barriers/draws != j*barriers/draws;
++                if (fetch) {
++                    list.push_back(read);
++                    NmCommandRecord bar{};
++                    bar.opcode = NM_CMD_BARRIER;
++                    bar.pass_id = 1;
++                    bar.inline_args[0] = 1;
++                    bar.inline_args[1] = general ? 1 : 0;
++                    list.push_back(bar);
++                }
++                rect.scissor_x = (j*47) % 2700;
++                rect.scissor_y = (j*23) % 1700;
++                scissor.payload_offset = push_pod(rect).first;
++                list.push_back(scissor);
++                list.push_back(draw);
++                if (fetch) list.push_back(cmds[1]);
++            }
++            list.push_back(cmds[13]);
++            auto blob = build_batch(as_gen, list, resources, {}, {}, payload);
++            nm_pm4_a740_reset_pass_emit_stats();
++            NmPm4EmitConfig config{262144, 256, 1024, 128, chip,
++                NM_PM4_EMIT_FLAG_NO_RELOC_TABLES | (ib2 ? NM_PM4_EMIT_FLAG_GMEM_IB2 : 0u)};
++            NmPm4SegmentedResult result{};
++            assert(nm_pm4_a740_emit_batch(blob.data(), blob.size(), as_gen, &config, &result) == NM_EMIT_OK);
++            nm_pm4_a740_result_free(&result);
++            NmPm4PassEmitStats stats{};
++            nm_pm4_a740_get_pass_emit_stats(&stats);
++            assert(stats.gmem_emitted == unsigned(expect_gmem));
++            assert(stats.sysmem_emitted == unsigned(!expect_gmem));
++        };
++        const auto a750 = NM_ADRENO750_CHIP_ID;
++        check_route(a750, 500, 480, 2, 3, true, false, true, false, true);
++        check_route(a750, 250, 480, 32, 3, true, false, true, false, true);
++        check_route(a750, 250, 480, 33, 3, true, false, true, false, false);
++        check_route(a750, 500, 480, 96, 3, true, false, true, false, true);
++        check_route(a750, 500, 480, 97, 3, true, false, true, false, false);
++        check_route(a750, 100, 480, 2, 3, true, false, true, false, false);
++        check_route(a750, 500, 513, 2, 3, true, false, true, false, false);
++        check_route(a750, 500, 480, 2, 60, true, false, true, false, false);
++        check_route(a750, 500, 480, 2, 3, false, false, true, false, false);
++        check_route(a750, 500, 480, 2, 3, true, true, true, false, false);
++        check_route(a750, 500, 480, 2, 3, true, false, false, false, false);
++        check_route(a750, 500, 480, 2, 3, true, false, true, true, false);
++        check_route(NM_ADRENO740_CHIP_ID, 500, 480, 2, 3, true, false, true, false, false);
++        puts("PL190 linear composition checks passed");
+     }
+     // Negative 1: Unmatched GMEM BEGIN_PASS (no END_PASS) rejected strictly (Contract 3)
+     {

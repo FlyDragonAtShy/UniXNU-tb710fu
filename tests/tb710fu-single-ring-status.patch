@@ -1,0 +1,30 @@
+Subject: [TB710FU tests] Verify the single-ring software completion prefix
+
+Origin-Commit: UniXNU/Adreno740@fabdf173f4de125f4e5d09c961539658694e95f6
+Upstream-Ref: UniXNU/Adreno740@fabdf173f4de125f4e5d09c961539658694e95f6
+
+--- a/tests/test_submit.cpp
++++ b/tests/test_submit.cpp
+@@ -949,6 +949,7 @@
+         CHECK(p.submit.fencePending(f2));
+         uint32_t sub = 0, gret = 0, rret[2] = {};
+         CHECK(p.submit.softwareFenceStatus(&sub, &gret, rret) && rret[0] == 0); /* clamped before f1! */
++        CHECK(sub == f2 && gret == 0 && rret[1] == 0);
+         CHECK(p.vm.unmap(imp_h) == kIOReturnBusy);   /* maint_pins blocks unmap! */
+         CHECK(p.submit.wait(f1, &ringclock, 0) == kIOReturnBusy);
+         CHECK(p.submit.wait(f2, &ringclock, 0) == kIOReturnBusy); /* wait(f2) refuses while f1 is retiring! */
+@@ -1031,11 +1032,14 @@
+         CHECK(!p.submit.hasAnyRetiring());
+         CHECK(!p.submit.fencePending(f1));
+         CHECK(p.submit.outstanding() == 1); /* only f2 remains */
++        CHECK(p.submit.softwareFenceStatus(&sub, &gret, rret));
++        CHECK(sub == f2 && gret == f1 && rret[0] == f1 && rret[1] == f1);
+         NativeAdrenoSubmit::RetireBatch batch2{};
+         CHECK(p.submit.beginRetireCompleted(&batch2) == kIOReturnSuccess);
+         CHECK(batch2.inline_retired == 1 && batch2.job_count == 0 && batch2.acquire_count == 0);
+         CHECK(!p.submit.fencePending(f2));
+         CHECK(p.submit.softwareFenceStatus(&sub, &gret, rret) && rret[0] == f2);
++        CHECK(sub == f2 && gret == f2 && rret[1] == f2);
+ 
+         /* Immediately after finishRetireCompleted clears retiring, submit() succeeds cleanly! */
+         uint32_t f3 = 0;

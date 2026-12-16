@@ -18,12 +18,17 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include "Tb710fuA750/QcomRpmh.h"
+#include "Tb710fuPowerPolicy.h"
 
 extern "C" {
 extern uint64_t tb710fu_cpu_idle_mach(int cpu);
@@ -37,6 +42,32 @@ extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void);
 extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t, uint32_t, uint32_t);
 
 namespace {
+int gPowerMode = TbPower::Balanced;
+uint64_t gInteractionStart = 0;
+struct sysctl_oid gPowerModeOid;
+
+int powerModeControl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    int mode = tb710fu_power_mode();
+    const int err = sysctl_handle_int(oid, &mode, 0, req);
+    if (err || !req->newptr) return err;
+    if (!TbPower::valid(mode)) return EINVAL;
+    __atomic_store_n(&gPowerMode, mode, __ATOMIC_RELAXED);
+    return 0;
+}
+
+void registerPowerMode() {
+    auto &oid = gPowerModeOid;
+    oid.oid_parent = &sysctl__kern_children;
+    oid.oid_number = OID_AUTO;
+    oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    oid.oid_name = "tb710fu_power_mode";
+    oid.oid_handler = powerModeControl;
+    oid.oid_fmt = "I";
+    oid.oid_descr = "SM8650 energy mode: 0 automatic, 1 low, 2 high";
+    oid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&oid);
+}
+
 constexpr unsigned kDomains = 4;
 constexpr unsigned kCpus = 6;
 constexpr uint64_t kDomainBase[kDomains] = {0x17d91000, 0x17d92000, 0x17d93000, 0x17d94000};
@@ -89,10 +120,6 @@ constexpr uint32_t kCpuDdrKbps[kDdrLevels] = {
 // under, while two domains saturating do trip it. The measured static desktop
 // averages roughly 260 ‰ by this metric.
 constexpr uint32_t kSustainedAvgPm = 500u;
-// A single performance domain must stay this hot for kHotSustainTicks windows
-// before a one-thread workload is treated as sustained.
-constexpr uint32_t kHotBusyPm = 800u;
-constexpr unsigned kHotSustainTicks = 6u;
 // Ceiling for DDR when the window is not "really loaded": one background core
 // cannot consume the full LPDDR5X tier, and level 5 (8.2 GB/s) keeps ACV
 // perfmode off (< 10.69 GB/s) on an idle desktop. Framing bypasses this cap.
@@ -440,6 +467,8 @@ void initEnabledWindows(bool applyStaticVote) {
 
 void governorThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "tb710fu-cpufreq");
+    registerPowerMode();
+    bool advertised = false;
     uint64_t lastIdle[kCpus] = {};
     uint64_t lastT = mach_absolute_time();
     for (unsigned c = 0; c < kCpus; ++c) {
@@ -453,12 +482,10 @@ void governorThread(void *, wait_result_t) {
     unsigned curL3 = 0;
     unsigned downL3 = 0;
 
-    uint64_t frameAbs = 0, frameEnd = 0, touchBoostAbs = 0, highFpsHoldAbs = 0, highFpsEnd = 0;
-    uint64_t subWinNs = 0;
-    uint32_t subWinCount = 0;
+    uint64_t frameAbs = 0, frameEnd = 0, interactionAbs = 0, highFpsEnd = 0;
+    int mode = -1;
+    TbPower::SubmitWindow submitWindow = {};
     nanoseconds_to_absolutetime(static_cast<uint64_t>(gFrameMs) * 1000000ull, &frameAbs);
-    nanoseconds_to_absolutetime(400000000ull, &touchBoostAbs);
-    nanoseconds_to_absolutetime(400000000ull, &highFpsHoldAbs);
     uint32_t submits = 0, retired = 0;
     native_adreno_fences(&submits, &retired);
 
@@ -470,17 +497,32 @@ void governorThread(void *, wait_result_t) {
     bool ddrInitTried = false;
     uint64_t ddrDelayNs = 0;
     unsigned downDdr = 0;
-    // Hysteresis state for the static-desktop policy (see kHotSustainTicks).
-    unsigned hotTicks = 0;      // consecutive windows with one domain really hot
+    TbPower::SustainedLoad load = {};
     unsigned deepIdleTicks = 0; // consecutive windows below kDeepIdleBusyPm
     bool deepIdle = false;
     bool sustained = false;
 
     for (;;) {
+        if (!advertised) {
+            if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+                constexpr unsigned sources = kIOPMSupportedOnAC | kIOPMSupportedOnBatt;
+                root->publishFeature("LowPowerMode", sources, nullptr);
+                root->publishFeature("HighPowerMode", sources, nullptr);
+                advertised = true;
+            }
+        }
+        const int requested = tb710fu_power_mode();
+        const auto &policy = TbPower::policies[requested];
+        if (mode != requested) {
+            mode = requested;
+            nanoseconds_to_absolutetime(policy.interactionMs * 1000000ull, &interactionAbs);
+            highFpsEnd = frameEnd = 0;
+            submitWindow.reset();
+        }
         // Sample inside a 144 Hz frame during interaction. Leave static screens
         // on the normal cadence and use the slow tier only with the panel dark.
         const bool quietPanel = deepIdle && !fastPoll && tb710fu_backlight_is_off();
-        IOSleep(quietPanel ? 64u : (fastPoll ? 6u : 16u));
+        tb710fu_governor_wait(quietPanel ? 64u : (fastPoll ? 6u : policy.idleCpuMs), lastT);
         const bool screenOff = tb710fu_backlight_is_off();
         const uint64_t t = mach_absolute_time();
         const uint64_t dt = t - lastT;
@@ -494,35 +536,29 @@ void governorThread(void *, wait_result_t) {
         // Background GPU jobs still count toward load. They should not
         // request a display FPS floor while the physical LEDs are off.
         if (screenOff) {
-            highFpsEnd = frameEnd = subWinNs = 0;
-            subWinCount = 0;
+            highFpsEnd = frameEnd = 0;
+            submitWindow.reset();
         }
         if (frameAbs) {
-            uint32_t now = 0, retNow = 0;
+            uint32_t now = 0, retNow = 0, delta = 0;
             if (native_adreno_fences(&now, &retNow)) {
-                const uint32_t delta = now - submits;
-                if (!screenOff && delta != 0u) {
-                    frameEnd = t + frameAbs;
-                    if (!subWinCount) subWinNs = 0;
-                    subWinCount += delta;
-                }
+                if (!screenOff) delta = now - submits;
                 submits = now;
+                if (delta != 0u) {
+                    const uint64_t hold = mode == TbPower::Saver && frameAbs > interactionAbs
+                                              ? interactionAbs : frameAbs;
+                    frameEnd = t + hold;
+                }
             }
-            if (subWinCount) subWinNs += ns;
-            if (subWinCount >= 4u || (subWinCount >= 2u && subWinNs <= 24000000ull)) {
+            if (submitWindow.update(ns, delta)) {
                 // Two quick submissions or four within 250 ms (continuous UI drag,
                 // mouse/trackpad movement, scrolling, video, or 3D): hold SM8650 low-voltage
                 // efficiency-knee CPU + L3 + DDR floors so WindowServer never stalls at ~600 MHz.
-                highFpsEnd = t + highFpsHoldAbs;
-                subWinNs = 0;
-                subWinCount = 0;
-            } else if (subWinNs >= 250000000ull) {
-                subWinNs = 0;
-                subWinCount = 0;
+                highFpsEnd = t + interactionAbs;
             }
         }
         const uint64_t lastTouch = tb710fu_touch_last_mach();
-        const bool touchBoost = !screenOff && (lastTouch != 0 && t >= lastTouch && (t - lastTouch) < touchBoostAbs);
+        const bool touchBoost = !screenOff && (lastTouch != 0 && t >= lastTouch && (t - lastTouch) < interactionAbs);
         const bool highFps = (t < highFpsEnd) || touchBoost;
         const bool framing = (t < frameEnd) || highFps;
         if (framing) __atomic_fetch_add(&gFrameWindows, 1u, __ATOMIC_RELAXED);
@@ -583,13 +619,7 @@ void governorThread(void *, wait_result_t) {
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
             if (highFps) {
-                // High-FPS floor: hold SM8650 active gaming knee across all 4 clusters
-                // (d0=1459, d1=1920, d2=2170, d3=1920 MHz) so active 120+ Hz frames never
-                // dip into low-clock ramp latency between vsyncs or during UI interactions.
-                static constexpr uint32_t kInteractiveFloorKHz[kDomains] = {
-                    1459200u, 1920000u, 2169600u, 1920000u
-                };
-                while (want + 1 < l.count && l.khz[want] < kInteractiveFloorKHz[d]) {
+                while (want + 1 < l.count && l.khz[want] < policy.cpuFloorKHz[d]) {
                     ++want;
                 }
             } else if (framing && busy[d] >= 40) {
@@ -607,19 +637,19 @@ void governorThread(void *, wait_result_t) {
                     while (want + 1 < l.count && l.khz[want] * 3 < l.khz[l.count - 1]) ++want;
                 }
             }
-            if (thermalCapKHz) {
-                while (want > 0 && l.khz[want] > thermalCapKHz[d]) --want;
-            }
+            uint32_t cap = thermalCapKHz ? thermalCapKHz[d] : l.khz[l.count - 1];
+            if (mode == TbPower::Saver && cap > TbPower::saverCapKHz[d]) cap = TbPower::saverCapKHz[d];
+            while (want > 0 && l.khz[want] > cap) --want;
             if (want > cur[d]) {
                 cur[d] = want;
                 down[d] = 0;
                 setDomainLevel(d, want);
                 ++changes[d];
             } else if (want < cur[d]) {
-                const bool overThermal = (thermalCapKHz && l.khz[cur[d]] > thermalCapKHz[d]);
-                if (overThermal || ++down[d] >= downHold) {
+                const bool overCap = l.khz[cur[d]] > cap;
+                if (overCap || ++down[d] >= downHold) {
                     // During active framing, step down gradually to avoid sawtooth frame jitter.
-                    const unsigned next = (!overThermal && framing && cur[d] > want + 2u) ? (cur[d] - 2u) : want;
+                    const unsigned next = (!overCap && framing && cur[d] > want + 2u) ? (cur[d] - 2u) : want;
                     cur[d] = next;
                     down[d] = 0;
                     setDomainLevel(d, next);
@@ -633,18 +663,14 @@ void governorThread(void *, wait_result_t) {
         // `sustained` means "the window is genuinely loaded". A single core
         // briefly spiking to 100 % is NOT enough: either the aggregate of the
         // per-domain peaks says the machine is busy, or one domain must stay hot
-        // for kHotSustainTicks windows. Background threads that migrate between
+        // for six windows. Background threads that migrate between
         // cores fail both tests, which is exactly the measured case.
         // `framing` bypasses this entirely — see the call sites below.
         uint64_t sumBusy = 0;
         for (unsigned d = 0; d < kDomains; ++d) sumBusy += busy[d];
         const uint32_t avgBusy = static_cast<uint32_t>(sumBusy / kDomains);
-        if ((framing || touchBoost) && maxPBusy >= kHotBusyPm) {
-            if (hotTicks < kHotSustainTicks) ++hotTicks;
-        } else {
-            hotTicks = 0;
-        }
-        sustained = (avgBusy >= kSustainedAvgPm) || (hotTicks >= kHotSustainTicks);
+        const bool hotDomain = load.update(busy);
+        sustained = avgBusy >= kSustainedAvgPm || (hotDomain && mode != TbPower::Saver);
 
         // maxPBusy deliberately excludes d0 (it only aggregates the performance
         // domains, see the `d > 0` guard on its update), so a quiet big cluster
@@ -676,12 +702,12 @@ void governorThread(void *, wait_result_t) {
                 // desktop) because the `>= 650` branch below unconditionally
                 // selected the highest level. Outside framing, the top slot now
                 // requires a genuinely sustained load; a single-core burst tops
-                // out at 60 % of the ladder until kHotSustainTicks confirms it.
+                // out at 60 % of the ladder until sustained load is confirmed.
                 const unsigned ceilL3 = (gL3Levels.count - 1) * 60u / 100u;
                 if (maxPBusy < 650) {
                     wantL3 = static_cast<unsigned>(maxPBusy * (gL3Levels.count - 1) / 650);
                     if (highFps) {
-                        while (wantL3 + 1 < gL3Levels.count && gL3Levels.khz[wantL3] < 1344000u) {
+                        while (wantL3 + 1 < gL3Levels.count && gL3Levels.khz[wantL3] < policy.l3FloorKHz) {
                             ++wantL3;
                         }
                     } else if (framing) {
@@ -754,9 +780,11 @@ void governorThread(void *, wait_result_t) {
                     wantDdr = 2u;
                 }
                 if (highFps) {
-                    const unsigned floorDdr = (maxPBusy >= 120u) ? kTopCeilDdr : 4u;
+                    const unsigned floorDdr = mode == TbPower::Performance ? 6u :
+                                              (maxPBusy >= 120u ? kTopCeilDdr : 4u);
                     if (wantDdr < floorDdr) wantDdr = floorDdr;
                 }
+                if (mode == TbPower::Saver && wantDdr > 6u) wantDdr = 6u;
                 if (gpuTemp >= 910 && wantDdr > 8u) {
                     wantDdr = 8u;
                 }
@@ -781,6 +809,34 @@ void governorThread(void *, wait_result_t) {
     }
 }
 }  // namespace
+
+extern "C" int tb710fu_power_mode(void) {
+    return __atomic_load_n(&gPowerMode, __ATOMIC_RELAXED);
+}
+
+// The touch and display workloops only signal the governor threads. Never
+// run clock, memory or GPU votes on those latency-sensitive paths.
+extern "C" void tb710fu_interaction_started(uint64_t now) {
+    uint64_t old = __atomic_load_n(&gInteractionStart, __ATOMIC_RELAXED);
+    if (now > old && __atomic_compare_exchange_n(&gInteractionStart, &old, now, false,
+                                                  __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+        thread_wakeup(event_t(&gInteractionStart));
+}
+
+extern "C" void tb710fu_governor_wait(unsigned ms, uint64_t lastSample) {
+    // Active sampling already runs within a frame. Only idle waits are interruptible
+    // by a new interaction. Recheck after enqueue to cover wake-before-sleep.
+    if (ms <= 6u) {
+        IOSleep(ms);
+        return;
+    }
+    if (assert_wait_timeout(event_t(&gInteractionStart), THREAD_UNINT, ms, NSEC_PER_MSEC) == THREAD_WAITING) {
+        if (__atomic_load_n(&gInteractionStart, __ATOMIC_ACQUIRE) > lastSample)
+            clear_wait(current_thread(), THREAD_AWAKENED);
+        else
+            (void)thread_block(THREAD_CONTINUE_NULL);
+    }
+}
 
 extern "C" void tb710fu_cpufreq_start(void) {
     unsigned expected = 0;

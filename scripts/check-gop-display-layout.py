@@ -27,6 +27,9 @@ def check_generated_display():
     required = (
         '#include "GopDisplayLayout.h"',
         '#include "GopDisplayTiming.h"',
+        '#include "NativeLatchSchedule.h"',
+        'native_latch::planArm(cfg,edge,latchStart,fresh)',
+        'if(plan.coarseWake)latchTimer->wakeAtTime(plan.deadline)',
         'tb710fu_vsync_tick(now,edge,vsyncInterval,lastVsync,&vsyncNext)',
         'native_legacy_vsync_notify(this,stamp,continuous-(now-stamp),effInterval)',
         'tbApplyVigScaling(fw,fh,sx,sy,sw,sh)',
@@ -51,7 +54,9 @@ def check_generated_display():
         'native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],fenceTarget,useSurf)',
         'if(gopDirectPipeline)tryStageNext();',
         'if(stagedReady)flipStagedNow();',
-        't[6]=(uint8_t)(0x80u|aspect);',
+        't[6]=(uint8_t)((preferred?0x80u:0u)|aspect);',
+        'writeType7(x+24,120u,!boot144);',
+        'writeType7(x+47,144u,boot144);',
         'native_legacy_surface_base_offset(surface)',
         'sourceAddress+sourceOffset',
         'sourceBytes,sourceStride,width,height',
@@ -59,6 +64,8 @@ def check_generated_display():
         'sourceOffset+uint64_t(y)*shownStride',
     )
     missing = [marker for marker in required if marker not in transformed]
+    if transformed.count('tbArmFirstLatch();') != 2:
+        raise SystemExit('direct and staged flips must share the first latch deadline')
     if missing:
         raise SystemExit('generated scanout omits: ' + ', '.join(missing))
     ordered_hooks = (

@@ -1,0 +1,77 @@
+Subject: [TB710FU tests] Check A750 linear framebuffer-fetch ordering transitions
+
+Origin-Commit: breezeczz/UniXNU-caihong@cc0a82ec2bb4796e007ac712348a45fdab13546a
+Upstream-Ref: UniXNU/NativeMetal@aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9
+
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -644,6 +644,7 @@
+     }
+ }
+ 
++std::vector<std::pair<uint32_t,uint32_t>> extract_reg_writes(const uint32_t *, uint32_t);
+ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
+     const uint64_t as_gen = 7;
+     NmA740Tiled63Layout d_tiled{};
+@@ -1028,6 +1029,50 @@
+     assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
+     nm_pm4_a740_result_free(&res);
+ 
++
++    // PL186: exercise actual PM4 output for normal, fetch, duplicate fetch,
++    // normal. Use the existing upstream fixture, preserving its assertions.
++    {
++        auto check = [&](uint32_t chip, bool alias, bool load, bool fetch, bool expect_switch,
++                         bool depth = false) {
++            auto test_rp = rp;
++            if (!depth) {
++                test_rp.has_depth_stencil = 0;
++                test_rp.depth_stencil = {};
++            }
++            test_rp.colors[0].load_action = load ? NM_LOAD_ACTION_LOAD : NM_LOAD_ACTION_CLEAR;
++            auto begin = cmds[0];
++            begin.payload_offset = push_pod(test_rp).first;
++            begin.resource_count = depth ? 2 : 1;
++            if (alias) begin.inline_args[2] |= NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK;
++            auto read = cmds[1];
++            auto read_pso = pso;
++            if (fetch) read_pso.fs_flags |= 1u << 8;
++            read.payload_offset = push_pod(read_pso).first;
++            auto blob = build_batch(as_gen, {begin,cmds[1],cmds[11],read,cmds[11],read,cmds[1],cmds[11],cmds[13]},
++                                    ress, {}, {}, payload);
++            NmPm4EmitConfig conf{8192,256,1024,128,chip,NM_PM4_EMIT_FLAG_NO_RELOC_TABLES};
++            NmPm4SegmentedResult result{};
++            assert(nm_pm4_a740_emit_batch(blob.data(),blob.size(),as_gen,&conf,&result)==NM_EMIT_OK);
++            std::vector<uint32_t> modes;
++            for (auto [reg,val] : extract_reg_writes(result.words,result.word_count)) {
++                if (reg == GRAS_SC_CNTL(A7XX).reg)
++                    modes.push_back((val & A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__MASK) >>
++                                    A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__SHIFT);
++            }
++            const uint32_t strict = FLUSH_PER_OVERLAP_AND_OVERWRITE;
++            if (expect_switch) assert((modes == std::vector<uint32_t>{strict,NO_FLUSH,strict,NO_FLUSH}));
++            else assert((modes == std::vector<uint32_t>{(fetch || alias) ? strict : uint32_t(NO_FLUSH)}));
++            nm_pm4_a740_result_free(&result);
++        };
++        check(NM_ADRENO750_CHIP_ID,false,true,true,true);
++        check(NM_ADRENO750_CHIP_ID,true,true,true,false);
++        check(NM_ADRENO750_CHIP_ID,false,false,true,false);
++        check(NM_ADRENO750_CHIP_ID,false,true,false,false);
++        check(NM_ADRENO740_CHIP_ID,false,true,true,false);
++        check(NM_ADRENO750_CHIP_ID,false,true,true,false,true);
++        puts("PL186 raster order checks passed");
++    }
+     // Negative 1: Unmatched GMEM BEGIN_PASS (no END_PASS) rejected strictly (Contract 3)
+     {
+         NmRenderPassBeginPayload bad_rp = rp;
+@@ -7344,6 +7389,10 @@
+ } // namespace
+ 
+ int main(int argc, char **argv) {
++    if (argc == 2 && std::strcmp(argv[1], "--tb710fu-fetch") == 0) {
++        test_phase3_layer1_sysmem_3d_and_negatives(nullptr);
++        return 0;
++    }
+     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
+     const char *split_rd = (argc >= 3) ? argv[2] : nullptr;
+     const char *rd_3d = (argc >= 4) ? argv[3] : nullptr;

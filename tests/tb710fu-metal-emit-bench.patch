@@ -1,0 +1,34 @@
+Subject: [TB710FU tests] Time PM4 generation on macOS after the PL190 PM4 test patch
+
+Origin-Commit: breezeczz/UniXNU-caihong@cc0a82ec2bb4796e007ac712348a45fdab13546a
+Upstream-Ref: UniXNU/NativeMetal@aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9
+
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -7,6 +7,7 @@
+ //   5. Negative validation: stale generation, misaligned VA, bad magic, segment limit exceeded
+ //   6. Exports Mesa .rd files for live `cffdump --no-color` packet-by-packet verification.
+ 
++#include <time.h>
+ #include <cassert>
+ #include <cstdint>
+ #include <cstdio>
+@@ -1141,6 +1142,18 @@
+             nm_pm4_a740_get_pass_emit_stats(&stats);
+             assert(stats.gmem_emitted == unsigned(expect_gmem));
+             assert(stats.sysmem_emitted == unsigned(!expect_gmem));
++            if (expect_gmem && barriers == 2) {
++                NmPm4SegmentedResult out{};
++                uint64_t start = 0;
++                for (int j=0;j<2300;j++) {
++                    if (j==300) start=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++                    assert(nm_pm4_a740_emit_batch_inprocess_borrowed(blob.data(),blob.size(),as_gen,&config,&out)==NM_EMIT_OK);
++                    nm_pm4_a740_release_borrowed();
++                }
++                uint64_t elapsed=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-start;
++                printf("BENCH %u %u %u %.2f\n",out.word_count,out.ib2_word_count,out.ib2_patch_count,elapsed/2000000.0);
++            }
++
+         };
+         const auto a750 = NM_ADRENO750_CHIP_ID;
+         check_route(a750, 500, 480, 2, 3, true, false, true, false, true);

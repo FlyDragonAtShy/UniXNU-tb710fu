@@ -325,6 +325,14 @@ def main() -> None:
     # still holds its mapping references. Apply that ordering to the R16
     # synchronous path, which retains its per-submit access manifest.
     gen_submit = make_compile_view(out, adreno / 'NativeAdrenoSubmit.cpp', {
+        # UniXNU/Adreno740@fabdf173 only advances fence_issued_ for preemptive
+        # submission. In single-ring mode submitFramed owns the sequence.
+        # Seed the software prefix from that ring, then keep the upstream
+        # active-job scan so imported writes are acquired before retirement.
+        '    uint32_t issued=fence_issued_;\n'
+        '    uint32_t r_ret[2]={ring(0)->lastSubmitted(),0};\n':
+        '    uint32_t r_ret[2]={ring(0)->lastSubmitted(),0};\n'
+        '    const uint32_t issued=ring_count_==1 ? r_ret[0] : fence_issued_;\n',
         '    for(size_t i=0;i<job.count;++i) {\n'
         '        IOReturn retired=vm->retireJobAfterCompletion(job.handles[i]);\n'
         '        if(retired)status=retired;else ++stats_.references_retired;\n'

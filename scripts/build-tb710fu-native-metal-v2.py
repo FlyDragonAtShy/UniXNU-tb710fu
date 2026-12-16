@@ -52,6 +52,11 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0012-vertex-buffer-address-table.patch",
     "patches/native-metal/0013-a750-promote-fp16-near-subnormal-to-fp32.patch",
     "patches/native-metal/0014-skip-ubwc-pool-zero-for-private-rt.patch",
+    "patches/native-metal/0015-upstream-queue-priorities-and-present.patch",
+    "patches/native-metal/0016-upstream-shorten-submit-lock.patch",
+    "patches/native-metal/0017-a750-scope-linear-fetch-order.patch",
+    "patches/native-metal/0018-a750-gmem-linear-composition.patch",
+    "patches/native-metal/0019-a750-reuse-viewport.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (

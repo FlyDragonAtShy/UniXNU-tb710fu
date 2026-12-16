@@ -17,6 +17,27 @@ SOC_NAME = b"Qualcomm Snapdragon 8 Gen 3\0"
 EMPTY_SYSCFG = struct.pack("<6I", 0x53436667, 24, 24, 0x00020000, 0, 0)
 
 
+def energy_mode_compatibility(blob: bytes) -> bytes:
+    """Use the macOS 26C5035r three-mode compatibility profile on a desktop ADT.
+
+    This changes hw.model system-wide. Keep the board's product, serial,
+    compatible list, memory map and all child nodes byte-for-byte intact.
+    """
+    tree = read_nodes(blob)
+    root, children = tree
+    if enc_node(tree) != blob or [v for k, v in root if k == "model"] != [b"TB710FU\0"]:
+        raise ValueError("Expected an unmodified TB710FU desktop model")
+    product = [dict(props) for props, kids in children if name_of((props, kids)) == "product"]
+    if len(product) != 1 or product[0].get("unique-model") != b"TB710FU\0":
+        raise ValueError("Expected the TB710FU product identity")
+    index = root.index(("model", b"TB710FU\0"))
+    root[index] = ("model", b"Mac14,6\0")
+    updated = enc_node(tree)
+    if len(updated) != len(blob) or read_nodes(updated) != tree:
+        raise ValueError("Compatibility ADT failed readback")
+    return updated
+
+
 def add_desktop_properties(blob: bytes, serial: str | None = None) -> bytes:
     if serial is not None and not re.fullmatch(r"[A-Z0-9]{8,16}", serial):
         raise ValueError("Expected the board serial as 8–16 uppercase ASCII letters or digits")
@@ -59,8 +80,13 @@ def main() -> None:
     parser.add_argument("--adt", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--serial", help="Verified hardware serial for this tablet")
+    parser.add_argument("--energy-mode-compat", action="store_true",
+                        help="Change only an existing desktop ADT's system-wide model to Mac14,6")
     args = parser.parse_args()
-    updated = add_desktop_properties(args.adt.read_bytes(), args.serial)
+    if args.energy_mode_compat and args.serial:
+        parser.error("--energy-mode-compat requires an already prepared desktop ADT without --serial")
+    blob = args.adt.read_bytes()
+    updated = energy_mode_compatibility(blob) if args.energy_mode_compat else add_desktop_properties(blob, args.serial)
     args.out.write_bytes(updated)
 
 

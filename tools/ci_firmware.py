@@ -41,9 +41,52 @@ UFS_REQUIRED = [
 ]
 
 
+def firmware_patches(directory):
+    """Return the ordered series for each checkout, including LZMA-only patches."""
+    groups = {'unixnu': [], 'simplefb': [], 'darwinboot': []}
+    for path in sorted(directory.glob('*.patch')):
+        parts = path.stem.split('-', 2)
+        if (len(parts) != 3 or not re.fullmatch(r'[0-9]{4}', parts[0])
+                or parts[1] not in groups or not parts[2]):
+            raise SystemExit('Unrouted firmware patch: ' + path.name)
+        groups[parts[1]].append(path)
+    # The firmware receipt makes claims about these specific board changes.
+    for target, required in (('unixnu', {'0003', '0005'}), ('simplefb', {'0001'}),
+                             ('darwinboot', {'0002', '0004'})):
+        numbers = [p.name[:4] for p in groups[target]]
+        if missing := required.difference(numbers):
+            raise SystemExit(f'Missing {target} firmware patches: {sorted(missing)}')
+        if len(set(numbers)) != len(numbers):
+            raise SystemExit('Duplicate firmware patch number for ' + target)
+    return groups
+
+
+def check_revision(path, expected):
+    actual = subprocess.check_output(['git', '-C', str(path), 'rev-parse', 'HEAD'], text=True).strip()
+    if actual != expected:
+        raise SystemExit(f'Unexpected source revision for {path}: {actual}, expected {expected}')
+
+
+def patch_series(tree, patches, *, check_only):
+    # Check the whole group before writing any files in this checkout.
+    args = ['git', '-C', tree, 'apply', '--verbose']
+    command([*args, '--check', *patches], ROOT)
+    if not check_only:
+        command([*args, *patches], ROOT)
+
+
+def prepare_darwinboot(source, output):
+    tree = source / 'drivers/DarwinBoot'
+    if not (tree / '.git').exists():
+        command(['git', '-C', source, 'submodule', 'update', '--init', '--depth', '1',
+                 '--', 'drivers/DarwinBoot'], ROOT, output / 'darwinboot-submodule.log')
+    check_revision(tree, LOCK['darwin_boot']['commit'])
+    return tree
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=['build', 'collect'])
+    parser.add_argument('mode', choices=['check-patches', 'build', 'collect'])
     parser.add_argument('--ufs', action='store_true',
                         help='build with the opt-in UFS publication chain (TB710FU_ENABLE_UFS=1)')
     parser.add_argument('--lzma', action='store_true',
@@ -61,9 +104,14 @@ def main():
                 shutil.copy2(item, output / item.name)
         return
     for path, expected in ((source, LOCK['unixnu']['commit']), (uefi, LOCK['uefi']['commit'])):
-        actual = subprocess.check_output(['git', '-C', str(path), 'rev-parse', 'HEAD'], text=True).strip()
-        if actual != expected:
-            raise SystemExit('Unexpected source revision: ' + str(path))
+        check_revision(path, expected)
+    groups = firmware_patches(ROOT / 'firmware/patches')
+    if args.mode == 'check-patches':
+        patch_series(source, groups['unixnu'], check_only=True)
+        patch_series(uefi, groups['simplefb'], check_only=True)
+        if args.lzma:
+            patch_series(prepare_darwinboot(source, output), groups['darwinboot'], check_only=True)
+        return
     key_test = ROOT / 'firmware/overlay/Platforms/Lenovo/tb710fuPkg/Drivers/Tb710fuKeyInputDxe/Test/tb710fu_keys_host.c'
     key_binary = output / 'tb710fu-keys-host'
     command(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-pedantic', '-fsanitize=address,undefined',
@@ -74,31 +122,8 @@ def main():
     command(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-pedantic', '-fsanitize=address,undefined',
              '-fno-omit-frame-pointer', log_test, '-o', log_binary], ROOT, output / 'ramoops-test-build.log')
     command([log_binary], ROOT, output / 'ramoops-test.log')
-    # Patches are routed by target tree and applied in two phases. The 0001
-    # SimpleFb patch targets the uefi-sheng checkout and can go on immediately.
-    # The 0002 DarwinBoot patch targets UniXNU's drivers/DarwinBoot gitlink, which
-    # only becomes a populated checkout after 'defconfig' runs feeds.fetch. It is
-    # therefore applied in the second phase, after defconfig, and only when the
-    # LZMA kernel variant is requested.
-    simplefb_patches = []
-    darwinboot_patches = []
-    framework_patches = []
-    for patch in sorted((ROOT / 'firmware/patches').glob('*.patch')):
-        name = patch.name
-        if 'simplefb' in name:
-            simplefb_patches.append(patch)
-        elif ('unixnu-menu-tools' in name) or ('skip-second-menu' in name):
-            framework_patches.append(patch)
-        elif 'darwinboot' in name:
-            darwinboot_patches.append(patch)
-        else:
-            raise SystemExit('Unrouted firmware patch: ' + name)
-    for patch in framework_patches:
-        command(['git', '-C', source, 'apply', '--check', patch], ROOT)
-        command(['git', '-C', source, 'apply', patch], ROOT)
-    for patch in simplefb_patches:
-        command(['git', '-C', uefi, 'apply', '--check', patch], ROOT)
-        command(['git', '-C', uefi, 'apply', patch], ROOT)
+    patch_series(source, groups['unixnu'], check_only=False)
+    patch_series(uefi, groups['simplefb'], check_only=False)
     shutil.copytree(ROOT / 'firmware/overlay', uefi, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
     if args.ufs:
         # Flip the reviewed opt-in gate in the deployed copy only. The repository
@@ -115,19 +140,9 @@ def main():
     common = ['-D', str(ROOT), '--os', PROFILE]
     command(driver + ['defconfig', 'tb710fu_macos_defconfig'] + common, source, output / 'defconfig.log')
     if args.lzma:
-        # defconfig only writes .config; it does not initialize submodules. DarwinBoot
-        # is a gitlink under UniXNU (drivers/DarwinBoot), so initialize exactly that
-        # submodule before applying the LZMA patch. The firmware build step later runs
-        # feeds.update_submodules, which leaves a dirty submodule alone, so the patch
-        # survives into the EDK II compile.
-        command(['git', '-C', str(source), 'submodule', 'update', '--init', '--depth', '1',
-                 '--', 'drivers/DarwinBoot'], ROOT, output / 'darwinboot-submodule.log')
-        darwinboot = source / 'drivers/DarwinBoot'
-        if not (darwinboot / '.git').exists():
-            raise SystemExit('DarwinBoot submodule still not populated after explicit init')
-        for patch in darwinboot_patches:
-            command(['git', '-C', str(darwinboot), 'apply', '--check', patch], ROOT)
-            command(['git', '-C', str(darwinboot), 'apply', patch], ROOT)
+        # The pinned framework leaves modified submodules alone during feeds.fetch.
+        darwinboot = prepare_darwinboot(source, output)
+        patch_series(darwinboot, groups['darwinboot'], check_only=False)
         os.environ['UNIXNU_ENABLE_LZMA'] = '1'
         # The LZMA decoder is a NULL library; NULL| paths are only valid in a DSC
         # component override block, not in an INF [LibraryClasses] section. Add the
@@ -253,6 +268,11 @@ def main():
               'abl_changed': False, 'hardware_boot_verified': False,
               'ufs_chain': {'enabled': bool(args.ufs), 'modules': ufs_modules},
               'lzma_kernel': {'enabled': bool(args.lzma), 'darwinboot_patched': lzma_verified}}
+    report['patches'] = [
+        {'target': target, 'name': patch.name, 'sha256': hashlib.sha256(patch.read_bytes()).hexdigest()}
+        for target, series in groups.items() if target != 'darwinboot' or args.lzma
+        for patch in series
+    ]
     report['input'] = {'driver': REQUIRED[9], 'host_model_test': 'PASS',
                        'physical_keys_verified': False, 'pmic_configuration_writes': False}
     report['ramoops_viewer'] = {'driver': REQUIRED[10], 'host_decoder_test': 'PASS',

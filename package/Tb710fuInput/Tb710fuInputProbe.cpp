@@ -34,6 +34,8 @@
 #include <IOKit/IOMessage.h>
 #include "ArmCpuSleep.h"
 #include "Tb710fuStandby.h"
+#include "Tb710fuTouchPacing.h"
+#include "../Tb710fuPowerPolicy.h"
 
 extern "C" int armcpu_sleep_register(const struct armcpu_sleep_board *);
 extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats;
@@ -1211,8 +1213,8 @@ uint8_t gPrevTouchIds[TB710FU_HID_TOUCH_MAX_CONTACTS];
 uint16_t gPrevTouchX[TB710FU_HID_TOUCH_MAX_CONTACTS];
 uint16_t gPrevTouchY[TB710FU_HID_TOUCH_MAX_CONTACTS];
 unsigned gPrevTouchCount = 0u;
-uint64_t gLastTouchSubmitMach = 0u;
-uint64_t gLastPointerMoveMach = 0u;
+TbTouchPacing gTouchPacing = {};
+TbTouchPacing gPointerPacing = {};
 
 inline uint64_t dynamic_touch_pace_ticks(void)
 {
@@ -1303,12 +1305,8 @@ void touch_submit(const struct tb710fu_track_point *points, int count)
         }
     }
     const uint64_t submitNow = mach_absolute_time();
-    if (!topologyChanged && downCount > 0u && gTouchReportSent && gLastTouchSubmitMach != 0u) {
-        const uint64_t paceTicks = dynamic_touch_pace_ticks();
-        if (submitNow >= gLastTouchSubmitMach && (submitNow - gLastTouchSubmitMach) < paceTicks) {
-            return;
-        }
-    }
+    const uint64_t paceTicks = dynamic_touch_pace_ticks();
+    if (!topologyChanged && downCount && gTouchReportSent && !gTouchPacing.due(submitNow, paceTicks)) return;
 
     length = tb710fu_hid_touch_report(contacts, slot, report, sizeof(report));
     if (length == 0u) return;
@@ -1328,7 +1326,7 @@ void touch_submit(const struct tb710fu_track_point *points, int count)
         gPrevTouchY[j] = nextY[j];
     }
     if (downCount) __atomic_add_fetch(&gTouchActiveReports, 1u, __ATOMIC_RELAXED);
-    gLastTouchSubmitMach = submitNow;
+    gTouchPacing.sent(submitNow, paceTicks, topologyChanged);
     memcpy(gLastTouch, report, length);
     gTouchReportSent = true;
 }
@@ -1565,7 +1563,9 @@ void touch_loop(void)
             }
         }
         if (count > 0) {
-            __atomic_store_n(&gTouchLastMach, mach_absolute_time(), __ATOMIC_RELAXED);
+            const uint64_t contactTime = mach_absolute_time();
+            __atomic_store_n(&gTouchLastMach, contactTime, __ATOMIC_RELAXED);
+            if (!gPrevTouchCount) tb710fu_interaction_started(contactTime);
             __atomic_add_fetch(&gTouchContacts, 1u, __ATOMIC_RELAXED);
             __atomic_store_n(&gTouchLastX, (uint32_t)rawPoints[0].x, __ATOMIC_RELAXED);
             __atomic_store_n(&gTouchLastY, (uint32_t)rawPoints[0].y, __ATOMIC_RELAXED);
@@ -1610,12 +1610,11 @@ void touch_loop(void)
                 if (px != pointerX || py != pointerY) {
                     const uint64_t pNow = mach_absolute_time();
                     const uint64_t pPace = dynamic_touch_pace_ticks();
-                    if (gLastPointerMoveMach == 0u || pNow < gLastPointerMoveMach ||
-                        (pNow - gLastPointerMoveMach) >= pPace) {
+                    if (gPointerPacing.due(pNow, pPace)) {
                         pointerX = px;
                         pointerY = py;
                         pointer_submit(1, pointerX, pointerY);
-                        gLastPointerMoveMach = pNow;
+                        gPointerPacing.sent(pNow, pPace, false);
                     }
                 }
             }
@@ -1631,6 +1630,7 @@ void touch_loop(void)
             pointer_submit(0, pointerX, pointerY);
             IOSleep(1);
             pointer_submit(1, pointerX, pointerY);
+            gPointerPacing.sent(mach_absolute_time(), dynamic_touch_pace_ticks(), true);
             pointerId = rawPoints[0].id;
         }
 
@@ -1908,7 +1908,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
                     st.cpu_off_failures);
         const bool coverClosedNow = (gCoverPin.va != 0u) &&
                                     ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
-        if ((power || cover || st.last_reason == 2u) && !coverClosedNow && root) {
+        if ((power || cover || st.last_reason == ArmcpuWakeSource) && !coverClosedNow && root) {
             (void)tb710fu_backlight_power(true);
             root->requestUserActive(gKeysDevice, cover ? "HallCover" : "PowerButton");
         }
@@ -1994,6 +1994,8 @@ void keys_loop(void)
     uint64_t pwrDownNs = 0u;
     uint64_t pwrSleepDeadlineNs = 0u;
     uint64_t sysSleepDeadlineNs = 0u;
+    uint64_t wakePromoteRetryNs = 0u;
+    const char *wakePromoteReason = nullptr;
     bool pwrSwallowed = false;
     bool releasingWake = false;
     uint64_t holdUntilNs = 0;
@@ -2004,11 +2006,50 @@ void keys_loop(void)
 
         if (__atomic_exchange_n(&gKeyResume, 0u, __ATOMIC_ACQ_REL)) {
             pwrSleepDeadlineNs = sysSleepDeadlineNs = pwrDownNs = holdUntilNs = 0;
+            wakePromoteRetryNs = 0u;
+            wakePromoteReason = nullptr;
             prevStable = 0;
             pwrSwallowed = false;
             releasingWake = true;
             tb710fu_key_filter_reset(&gKeyFilter);
             keys_submit(0);
+            /* IOPMrootDomain resumes from SLEEP_STATE into DarkWake (0->9) and
+             * withholds kIOMessageSystemHasPoweredOn from registerSleepWakeInterest
+             * until FullWake. Promote DarkWake->FullWake and light the panel here
+             * immediately on a user wake (PON key or Hall cover) so one press wakes. */
+            const bool power = __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE) != 0u;
+            const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE) != 0u;
+            const auto &st = armcpu_sleep_stats;
+            const bool coverClosedNow = (gCoverPin.va != 0u) &&
+                                        ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
+            if ((power || cover || st.last_reason == ArmcpuWakeSource) && !coverClosedNow) {
+                const char *reason = cover ? "HallCover" : "PowerButton";
+                TB710FU_LOG("standby: resume wake (%s, reason=%u) -> UserActive + backlight ON\n",
+                            reason, st.last_reason);
+                if (auto *root = ::IOService::getPMRootDomain()) {
+                    root->requestUserActive(gKeysDevice, reason);
+                }
+                (void)tb710fu_backlight_power(true);
+                if (cover) __atomic_add_fetch(&gCoverOpens, 1u, __ATOMIC_RELAXED);
+                else __atomic_add_fetch(&gKeyWakes, 1u, __ATOMIC_RELAXED);
+                /* Retry requestUserActive once after 200 ms in case IOPMrootDomain
+                 * was still finishing SLEEP_STATE->ON_STATE (0->9) on the first call. */
+                wakePromoteReason = reason;
+                wakePromoteRetryNs = now + 200000000ull;
+            }
+        }
+        if (wakePromoteRetryNs != 0u && now >= wakePromoteRetryNs) {
+            wakePromoteRetryNs = 0u;
+            const char *reason = wakePromoteReason ? wakePromoteReason : "PowerButton";
+            wakePromoteReason = nullptr;
+            const bool coverClosedNow = (gCoverPin.va != 0u) &&
+                                        ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
+            if (!coverClosedNow) {
+                if (auto *root = ::IOService::getPMRootDomain()) {
+                    root->requestUserActive(gKeysDevice, reason);
+                }
+                (void)tb710fu_backlight_power(true);
+            }
         }
         if (pwrSleepDeadlineNs != 0u && now >= pwrSleepDeadlineNs) {
             pwrSleepDeadlineNs = 0u;
@@ -2058,6 +2099,8 @@ void keys_loop(void)
                 __atomic_add_fetch(&gKeyPowerPresses, 1u, __ATOMIC_RELAXED);
                 pwrSleepDeadlineNs = 0u;
                 sysSleepDeadlineNs = 0u;
+                wakePromoteRetryNs = 0u;
+                wakePromoteReason = nullptr;
                 if (tb710fu_backlight_is_off()) {
                     pwrSwallowed = true;
                     TB710FU_LOG("keys: power down (asleep) -> wake + backlight ON\n");
@@ -2115,6 +2158,8 @@ void keys_loop(void)
                     if (prevClosed >= 0) {
                         if (rawClosed) {
                             pwrSleepDeadlineNs = 0u;
+                            wakePromoteRetryNs = 0u;
+                            wakePromoteReason = nullptr;
                             if (!tb710fu_backlight_is_off()) {
                                 TB710FU_LOG("cover: closed (GPIO66=0) -> backlight OFF\n");
                                 if (tb710fu_backlight_power(false)) {

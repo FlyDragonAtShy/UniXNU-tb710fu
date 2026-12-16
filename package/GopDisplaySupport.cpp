@@ -1324,8 +1324,8 @@ static unsigned dsiSendRefreshDcsPair(volatile uint32_t *dsi0, volatile uint32_t
     dsi1[0x011cu / 4u] = origClk1 | 0x23fu;
     dsi0[0x0004u / 4u] = origCtrl0 | 7u;
     dsi1[0x0004u / 4u] = origCtrl1 | 7u;
-    dsi0[0x003cu / 4u] = 0x94000000u; /* BROADCAST_EN | FROM_FB | LP */
-    dsi1[0x003cu / 4u] = 0x94000000u;
+    dsi0[0x003cu / 4u] = 0x90000000u; /* BROADCAST_EN | EMBEDDED_MODE | HS */
+    dsi1[0x003cu / 4u] = 0x90000000u;
     // SM8650 dsi_ctrl_hw_22_schedule_dma_cmd: bit 28 enables line scheduling.
     // DYN_REFRESH_DONE was observed near VSYNC (lines 2-14). In that
     // case trigger directly instead of scheduling a line that already passed.
@@ -1446,11 +1446,12 @@ static int tb710fu_panel_switch_hz_impl(unsigned targetHz, bool allowFallback)
     if (allowFallback && dsiCmdBuffer(&prepared, &preparedPa) != 1u) return -7;
     tb710fu_vblank_switch_quiet(true);
 
-    /* Follow Lenovo msm_drm.ko dsi_bridge_pre_enable order:
-     * 1) Wait for active video in Frame N, then send NT36532 B2/B3 DCS scheduled
-     *    at Frame N+1 line 1 (so NT36532 latches the new TCON rate at Frame N+2).
-     * 2) Wait for active video in Frame N+1, then flush DSI + DPU INTF HFP
-     *    atomically so host timing ALSO latches at Frame N+2 (zero-frame desync). */
+    /* Same-frame atomic HFP-DFPS + NT36532 B2/B3 switch (zero-frame desync):
+     * 1) Wait for active video in Frame N, then stage double-buffered DSI + DPU
+     *    INTF HFP timing so the host latches the new htotal at Frame N+1 VSYNC.
+     * 2) Immediately (still in Frame N active video) schedule NT36532 B2/B3 DCS
+     *    in HS mode at Frame N+1 line 1 (VBP, before active scan) so both host
+     *    and panel TCON switch on Frame N+1 together without a 1-frame flash. */
     auto waitActiveVideo = [ctl]() {
         for (unsigned i = 0; i < 400u; ++i) {
             const uint32_t line = scanoutWord(ctl, kIntfFrameCounter[0] + 4u) & 0xffffu;
@@ -1460,19 +1461,16 @@ static int tb710fu_panel_switch_hz_impl(unsigned targetHz, bool allowFallback)
     };
 
     waitActiveVideo();
+    const uint32_t frameBeforeFlush = scanoutWord(ctl, kIntfFrameCounter[0]);
+    dsiApplyHfpDfps(dsi, ctl, curVtotal, targetHtotal);
     const unsigned dcsRc = dsiSendRefreshDcsPair(dsi, dsi + (0x2000u / 4u), hwTargetHz, false);
-    if (dcsRc == 1u) {
-        waitActiveVideo();
-        const uint32_t frameBeforeFlush = scanoutWord(ctl, kIntfFrameCounter[0]);
-        dsiApplyHfpDfps(dsi, ctl, curVtotal, targetHtotal);
-        for (unsigned i = 0; i < 400u; ++i) {
-            if (scanoutWord(ctl, kIntfFrameCounter[0]) != frameBeforeFlush) break;
-            IODelay(50);
-        }
-        dsi[0x01e8u / 4u] = 0u; /* Clear DSI_TIMING_DB_MODE after latch */
-        dsi[0x21e8u / 4u] = 0u;
-        __asm__ volatile("dsb sy" ::: "memory");
+    for (unsigned i = 0; i < 400u; ++i) {
+        if (scanoutWord(ctl, kIntfFrameCounter[0]) != frameBeforeFlush) break;
+        IODelay(50);
     }
+    dsi[0x01e8u / 4u] = 0u; /* Clear DSI_TIMING_DB_MODE after latch */
+    dsi[0x21e8u / 4u] = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
     tb710fu_vblank_switch_quiet(false);
 
     const unsigned measured = verifyPhysicalRate(hwTargetHz);

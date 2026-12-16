@@ -1,5 +1,26 @@
 # UEFI framework source patches
 
+The three UEFI workflows check patches before installing the compiler
+toolchain. Run `python3 tools/ci_firmware.py check-patches` from the device
+repository with the pinned checkouts under `.work/UniXNU` and
+`.work/uefi-sheng`. Use `--ufs` or `--lzma` to match the build variant.
+The LZMA check initializes the pinned DarwinBoot submodule if needed.
+The check leaves the target source files unpatched.
+
+Use `NNNN-target-description.patch` names. The target selects the checkout.
+
+| Target | Checkout | Patches | Variants |
+| --- | --- | --- | --- |
+| `unixnu` | UniXNU | 0003 adds Tools, 0005 skips the second menu | All |
+| `simplefb` | uefi-sheng | 0001 validates the framebuffer | All |
+| `darwinboot` | UniXNU/drivers/DarwinBoot | 0002 adds LZMA, 0004 marks handoff stages | LZMA |
+
+The build rechecks each group before applying it and records the names,
+targets and SHA-256 digests in `firmware-result.json`. Update the routing
+test when the series changes.
+
+## SimpleFb
+
 Baseline: UniXNU/uefi-sheng commit
 66421cb7bb5694843aec8de1ca3d1de4c20cca38.
 

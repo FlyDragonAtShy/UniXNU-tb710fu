@@ -86,7 +86,10 @@ enum {
 // for the scan-done event.
 enum { kScanTypeCached = 3 };
 // events
-enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };
+enum {
+  kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4,
+  kEvAssocDone = 9, kEvScanDone = 10, kEvDriverAvailable = 55,
+};
 // results of an association, as the framework numbers them
 enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
 
@@ -126,6 +129,15 @@ struct assoc_request27 {                                                        
   assoc_parameters network; uint8_t rest[0x290 - 0x8c];
 };
 struct link_event { uint8_t down, unused0[3]; int32_t rssi; uint16_t snr, noise; uint8_t unused1[4]; uint8_t involuntary, unused2[3]; uint32_t reason, subreason; uint8_t unused3[4]; };
+// 26C5035r airportd _bsd_80211_event_callback (0x37 / APPLE80211_M_DRIVER_AVAILABLE):
+// when en0 attaches after airportd startup (interfaceAdded), airportd initializes
+// node->isDriverAvailable = 0 and aborts CoreWiFi AUTO-JOIN with error 37 (DriverUnavailable)
+// until this event marks the driver available.
+struct driver_available_event {
+  uint32_t version, flags, available, event_id;
+  int32_t reason, sub_reason, minor_reason;
+  char reason_string[128];
+};
 static_assert(sizeof(scan_result) == 0x8e8 && __builtin_offsetof(scan_result, ssid_length) == 0x60 && __builtin_offsetof(scan_result, age_ms) == 0x84 &&
               __builtin_offsetof(scan_result, elements) == 0x8c && __builtin_offsetof(scan_result, timestamp) == 0x8d0, "scan result layout");
 static_assert(sizeof(assoc_parameters) == 0x7c && __builtin_offsetof(assoc_parameters, key) == 0x3c &&
@@ -135,6 +147,15 @@ static_assert(sizeof(assoc_request) == 592 && __builtin_offsetof(assoc_request, 
 static_assert(sizeof(assoc_request27) == 656 && __builtin_offsetof(assoc_request27, network) == 0x10, "24A446 association layout");
 static_assert(sizeof(channels_list) == 4824, "channel list layout");
 static_assert(sizeof(link_event) == 32, "link event layout");
+static_assert(sizeof(driver_available_event) == 0x9c &&
+              __builtin_offsetof(driver_available_event, flags) == 0x04 &&
+              __builtin_offsetof(driver_available_event, available) == 0x08 &&
+              __builtin_offsetof(driver_available_event, event_id) == 0x0c &&
+              __builtin_offsetof(driver_available_event, reason) == 0x10 &&
+              __builtin_offsetof(driver_available_event, sub_reason) == 0x14 &&
+              __builtin_offsetof(driver_available_event, minor_reason) == 0x18 &&
+              __builtin_offsetof(driver_available_event, reason_string) == 0x1c,
+              "26C5035r driver availability event");
 
 ifnet_t gIf;
 uint8_t gMac[6];
@@ -180,6 +201,13 @@ void post_event(uint32_t code, const void *payload, size_t length) {
   msg.dv[1].data_length = static_cast<uint32_t>(length); msg.dv[1].data_ptr = const_cast<void *>(payload);
   const int error = sheng_kev_post(&msg);
   if (code != kEvScanDone || error) log(6, "wifi-net: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);
+}
+unsigned gDriverAvailableScans;
+void post_driver_available(bool available) {
+  driver_available_event ev{};
+  ev.version = 1;
+  ev.available = available ? 1u : 0u;
+  post_event(kEvDriverAvailable, &ev, sizeof ev);
 }
 // link state for the network configuration: the interface's flags and the stack's own link events
 void post_link(bool up) {
@@ -246,7 +274,15 @@ void visible_status(nw_wifi_status &st) {
 }
 
 // ---- what the module tells us ----
-void on_scan_done() { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; gBeaconScanCursor = 0; post_event(kEvScanDone, nullptr, 0); }
+void on_scan_done() {
+  __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; gBeaconScanCursor = 0;
+  post_event(kEvScanDone, nullptr, 0);
+  nw_wifi_status st; nw_wifi_status_get(&st);
+  if (gPower && st.state < NW_STA_AUTH && gDriverAvailableScans < 3) {
+    ++gDriverAvailableScans;
+    post_driver_available(true);
+  }
+}
 // A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.
 thread_call_t gCachedScan;
 void cached_scan_done(thread_call_param_t, thread_call_param_t) { on_scan_done(); }
@@ -605,6 +641,7 @@ int apple80211(bool set, apple80211req &rq) {
       nw_wifi_power(gPower);
       sheng_wifi_wake();
       post_event(kEvPowerChanged, nullptr, 0);
+      if (gPower) { gDriverAvailableScans = 0; post_driver_available(true); }
       return 0;
     }
     case kScanReq: case kScanReqMultiple: {
@@ -614,7 +651,8 @@ int apple80211(bool set, apple80211req &rq) {
         if (current.state >= NW_STA_AUTH) return EBUSY; // preserve pending teardown
       }
       uint8_t buf[0x80]; if (copy_in(rq, buf, sizeof buf)) return EFAULT;
-      uint32_t ssidLength; memcpy(&ssidLength, buf + 16, 4); const uint8_t *ssid = buf + 20;
+      uint32_t ssidLength = 0; const uint8_t *ssid = buf + 20;
+      if (type == kScanReq) memcpy(&ssidLength, buf + 16, 4);
       uint32_t scanType = 0; if (type == kScanReq) memcpy(&scanType, buf + 0x34, 4);
       { static unsigned said; if (said++ < 16) log(6, "wifi-net: scan request: scan type %u, ssid length %u, %d networks held", scanType, ssidLength, nw_wifi_bss_count()); }
       // The held results are asked for: the list is read from its start and no scan runs (none held yet: a scan, as for the other types).
@@ -707,7 +745,11 @@ int apple80211(bool set, apple80211req &rq) {
   case kRate: return answer_value(rq, st.state == NW_STA_UP ? st.tx_rate_100kbps / 10 : 0);
   case kTxPower: return answer_value(rq, 15);
   case kDriverVersion: case kHardwareVersion: { const char *v = type == kDriverVersion ? "nativewifi 1" : "WCN7850"; strlcpy(reinterpret_cast<char *>(out.raw), v, 256); return copy_out(rq, out.raw, 256); }
-  case kCountryCode: { char cc[3]; country(cc); return answer_bytes(rq, cc, 3); }   // the two letters and a NUL (the daemon asks with a 3-byte buffer)
+  case kCountryCode: {
+    char cc[4] = {}; country(cc);
+    if (!rq.req_len || !rq.req_data) { memcpy(&rq.req_val, cc, 4); return 0; }
+    return answer_bytes(rq, cc, 3);
+  }   // the two letters and a NUL (the daemon asks with a 3-byte buffer)
   case kAssociateResult: return answer_value(rq, static_cast<uint32_t>(gAssocResult));
   case kSupportedChannels: case kHwSupportedChannels: {
     out.chans.version = 1; unsigned n = 0;
@@ -981,6 +1023,9 @@ void trafficLog(void *, wait_result_t) {
 #if SHENG_WIFI_ETHERNET
     if (!gIf) { gIf = sheng_ethernet_ifnet(); if (!gIf) continue; post_if_attached(); }
 #endif
+    if (gIf && gPower && st.state < NW_STA_AUTH && (second == 1 || second == 3 || second == 6)) {
+      post_driver_available(true);
+    }
     if (diagnostics && second % 10 == 0) {
       nw_control_stats control{}; nw_wifi_control_stats_get(&control);
       log(6, "wifi-net: control session %llu opened %llu closed %llu", static_cast<unsigned long long>(control.active_session),

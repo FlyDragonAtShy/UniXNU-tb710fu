@@ -330,8 +330,11 @@ def transform_display(source):
     request_include = '#include "NativeLegacyRequest.h"\n'
     if text.count(request_include) != 1:
         raise SystemExit('NativeLegacyDisplay.cpp request include changed')
+    # Origin-Commit: UniXNU/GopFramebuffer@14894a44020d1d63067336159d1391e94021ddd8
+    # The tablet already has a hardware vblank timestamp, so no software PLL is needed.
     text = text.replace(request_include,
-                        request_include + '#include "GopDisplayLayout.h"\n#include "GopDisplayTiming.h"\n', 1)
+                        request_include + '#include "GopDisplayLayout.h"\n#include "GopDisplayTiming.h"\n'
+                        '#include "NativeLatchSchedule.h"\n', 1)
     macro = 'OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)'
     if text.count(macro) != 1:
         raise SystemExit('NativeLegacyDisplay.cpp metaclass macro changed')
@@ -1316,6 +1319,10 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        gopDirectPipeline=(pipeMode!=0);\n'
          '        unsigned irqMode=1;PE_parse_boot_argn("gop-fence-irq",&irqMode,sizeof(irqMode));\n'
          '        gopFenceIrq=(irqMode!=0);\n'
+         '        unsigned latchMode=1;PE_parse_boot_argn("gop-latch-2stage",&latchMode,sizeof(latchMode));\n'
+         '        tbTwoStage=(latchMode!=0);\n'
+         '        nanoseconds_to_absolutetime(300000ull,&tbLatchLead);\n'
+         '        nanoseconds_to_absolutetime(150000ull,&tbLatchPoll);\n'
          '        unsigned surfMode=1;PE_parse_boot_argn("gop-surface-fence",&surfMode,sizeof(surfMode));\n'
          '        gopSurfaceFence=(surfMode!=0);\n'
          '        unsigned timedMode=0;PE_parse_boot_argn("gop-timed-present",&timedMode,sizeof(timedMode));\n'
@@ -1646,6 +1653,8 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         ('    uint64_t vsyncInterval=0,vsyncNext=0,lastVsync=0;\n',
          '    uint64_t vsyncInterval=0,vsyncNext=0,lastVsync=0;\n'
          '    uint64_t measuredPeriod=0,lastConfirmedLatchAbs=0;\n'
+         '    uint64_t tbLatchLead=0,tbLatchPoll=0;\n'
+         '    bool tbTwoStage=false;\n'
          '    Tb710fuPeriodEstimator periodEst;\n'
          '    bool gopTimedPresent=false,timedKickDeferred=false;\n'),
         ('    int shownSlot=-1,pendingSlot=-1;\n'
@@ -1879,7 +1888,6 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '            if(fenceSince)note(3,-1,request);\n'
          '            if(fenceSince) {\n'
          '                uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&ns);\n'
-         '                if(ns>=1000000ull && &native_adreno_display_fence_wait)native_adreno_display_fence_wait();\n'
          '                const uint32_t us=uint32_t(ns/1000);\n'
          '                native_legacy_direct[10]=native_legacy_direct[10]+us;\n'
          '                if(us>native_legacy_direct[11])native_legacy_direct[11]=us;\n'
@@ -1896,9 +1904,13 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '            }\n'
          '            fenceFor=nullptr;return true;\n'
          '        }\n'
-         '        if(!fenceSince) {fenceSince=mach_absolute_time();native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);}\n'
+         # Origin-Commit: UniXNU/GopFramebuffer@f76861825ce2a9903c614cb03d9d942b2a2d8f71
+         # Announce demand once, as soon as the first fence check fails.
+         '        if(!fenceSince) {\n'
+         '            fenceSince=mach_absolute_time();native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);\n'
+         '            if(&native_adreno_display_fence_wait)native_adreno_display_fence_wait();\n'
+         '        }\n'
          '        uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&ns);\n'
-         '        if(ns>=1000000ull && ns<17000000ull && &native_adreno_display_fence_wait)native_adreno_display_fence_wait();\n'
          '        if(ns>=250000000ull && !fenceSlow) {\n'
          '            gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),2,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);\n'
          '            native_legacy_direct[12]=native_legacy_direct[12]+1;\n'
@@ -1963,7 +1975,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        native_legacy_pipe_stats[1]=native_legacy_pipe_stats[1]+1;\n'
          '        stat(9);note(4,slot,request);noteFlipDelay(request);\n'
          '        shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;\n'
-         '        latchStart=mach_absolute_time();latchTimer->setTimeoutUS(150);\n'
+         '        tbArmFirstLatch();\n'
          '        if(gopDirectPipeline)tryStageNext();\n'
          '    }\n'
          '    void advanceStagedFence() {\n'
@@ -2031,6 +2043,17 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;\n'
          '        finishTransfer(request,true);\n'
          '    }\n',
+         '    void tbArmFirstLatch() {\n'
+         '        latchStart=mach_absolute_time();\n'
+         '        const uint64_t edge=native_legacy_vblank_active()?native_legacy_vblank_edge():0;\n'
+         '        const native_latch::Config cfg={true,tbTwoStage,vsyncInterval,tbLatchLead,tbLatchPoll};\n'
+         '        // Reject old edges and flips straddling vblank. In both cases a buffer may already be latched.\n'
+         '        const bool fresh=edge && edge<latchStart && latchStart-edge<vsyncInterval &&\n'
+         '                         latchStart-edge>tbLatchLead && vsyncHz==native_legacy_vblank_hz();\n'
+         '        const auto plan=native_latch::planArm(cfg,edge,latchStart,fresh);\n'
+         '        if(plan.coarseWake)latchTimer->wakeAtTime(plan.deadline);\n'
+         '        else latchTimer->setTimeoutUS(150);\n'
+         '    }\n'
          '    void latchTick() {\n'
          '        if(!latchRequest)return;\n'
          '        const uint64_t latchNow=mach_absolute_time();\n'
@@ -2146,7 +2169,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '                native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);\n'
          '                stat(9);note(4,slot,request);noteFlipDelay(request);\n'
          '                shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;\n'
-         '                latchStart=mach_absolute_time();latchTimer->setTimeoutUS(150);\n'
+         '                tbArmFirstLatch();\n'
          '                if(gopDirectPipeline)tryStageNext();\n'
          '                return;\n'
          '            }\n'),
@@ -2741,6 +2764,7 @@ def main():
         'archive_sha256': digest,
         'layout_header_sha256': sha(device / 'package/GopDisplayLayout.h'),
         'timing_header_sha256': sha(device / 'package/GopDisplayTiming.h'),
+        'latch_header_sha256': sha(device / 'package/NativeLatchSchedule.h'),
         'gop_revision': expected_gop,
         'fixture_sha256': report.get('fixture_sha256', sha(fixture_path)),
         'instance_size': report.get('instance_size', abi['instance_size']),

@@ -15,6 +15,7 @@
 //      gated off by default unless gpu-metal=1 or gpu-power>=1 is passed.
 
 #include "Tb710fuA750.h"
+#include "../Tb710fuPowerPolicy.h"
 #include "Tb710fuAddon.h"
 #include "GpuPowerBoard.h"
 #include "QcomRpmh.h"
@@ -1738,6 +1739,7 @@ bool sendDcvsVote(unsigned level)
 }
 
 extern "C" uint64_t tb710fu_touch_last_mach(void);
+extern "C" bool tb710fu_backlight_is_off(void);
 
 void dcvsWorker(void *, wait_result_t)
 {
@@ -1783,7 +1785,7 @@ void dcvsWorker(void *, wait_result_t)
 
     uint64_t idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
     for (;;) {
-        IOSleep(static_cast<uint32_t>(idleSleepMs));
+        tb710fu_governor_wait(static_cast<uint32_t>(idleSleepMs), prevTime);
         uint32_t ticks = 0;
         if (!hfiHealthy() || hfiCoreRead32(kBusyLo, ticks)) break;
         const uint64_t now = mach_absolute_time();
@@ -1834,30 +1836,32 @@ void dcvsWorker(void *, wait_result_t)
         if (lastTouch && now >= lastTouch) {
             absolutetime_to_nanoseconds(now - lastTouch, &touchAgeNs);
         }
-        const bool touchBoost = (touchAgeNs <= 200000000ull);
+        const bool screenOn = !tb710fu_backlight_is_off();
+        const int mode = tb710fu_power_mode();
+        const auto &policy = TbPower::policies[mode];
+        const bool saver = mode == TbPower::Saver;
+        const bool touchBoost = screenOn && touchAgeNs <= (saver ? 100000000ull : 200000000ull);
         uint64_t displayWaitAgeNs = 1000000000ull;
         const uint64_t lastDispWait = __atomic_load_n(&gDcvsDisplayWaitMach, __ATOMIC_RELAXED);
         if (lastDispWait && now >= lastDispWait) {
             absolutetime_to_nanoseconds(now - lastDispWait, &displayWaitAgeNs);
         }
-        const bool dispBoost = (displayWaitAgeNs <= 120000000ull) || (highRateAgeNs <= 160000000ull);
+        const bool dispBoost = screenOn && (displayWaitAgeNs <= 120000000ull ||
+                                             highRateAgeNs <= (saver ? 80000000ull : 160000000ull));
         const uint64_t busy = ok ? (busyNs < ns ? busyNs : ns) : 0u;
         const unsigned pct = ok ? static_cast<unsigned>((busy * 100u) / ns) : 0u;
         __atomic_store_n(&gDcvsBusy, pct, __ATOMIC_RELAXED);
 
-        /* Thermal-aware proportional DCVS across the 12 OPP levels (231..903 MHz):
-         * keep light UI/scrolling cool at 422..500 MHz, boost to 578 MHz when the
-         * display is actively waiting on GPU fences for 120 Hz pacing, ramp smoothly
-         * up to 903 MHz under sustained >= 55-75% load, and taper linearly between
-         * kSoftTemp and kCoolTemp to prevent bang-bang stutter. */
+        // UI floors only apply with a lit panel and a successful BCL handshake.
+        // Background compute still scales on real GPU busy time.
         const bool extended = (stockDvfs == 1u && ceiling == kTop);
         const unsigned uiFloor = (extended && ok && (dispBoost || touchBoost))
-                                     ? 6u /* 578 MHz: 120 Hz display fence wait or touch scroll */
-                                     : ((extended && ok && fenceAgeNs <= 150000000ull) ? 4u /* 422 MHz */ : 1u);
+                                     ? policy.gpuFloor
+                                     : ((screenOn && extended && ok && fenceAgeNs <= 150000000ull) ? 4u : 1u);
         idleSleepMs = (extended && (dispBoost || touchBoost) && !cooling)
                           ? 6u
                           : ((level == 1u && !cooling && !touchBoost && !dispBoost && pct < 3u && fenceAgeNs >= 400000000ull)
-                                 ? 40u
+                                 ? (screenOn && extended ? policy.idleGpuMs : 40u)
                                  : ((stockDvfs == 1u) ? 16u : 32u));
         const unsigned activeFloor = (pct >= 35u && kMediumLevel > uiFloor) ? kMediumLevel : uiFloor;
         // Downshift only when the next OPP should stay below the 55% ramp-up
@@ -1898,6 +1902,7 @@ void dcvsWorker(void *, wait_result_t)
         // Apply the interaction floor even when the proportional ramp starts
         // at level 1. Thermal limits below always have the final vote.
         if (!cooling && target < uiFloor) target = uiFloor;
+        if (saver && target > 8u) target = 8u; // 680 MHz, never raise the BCL or thermal ceiling
         if (!cooling && extended && ok && temp > kSoftTemp) {
             const unsigned span = static_cast<unsigned>(kCoolTemp - kSoftTemp);
             const unsigned headroom = (temp < kCoolTemp) ? static_cast<unsigned>(kCoolTemp - temp) : 0u;
@@ -1950,7 +1955,8 @@ IOReturn stagePublishGraphics()
     IOService *accel = native_adreno_accelerator_allocate();
     if (!accel || !accel->init() ||
         !accel->setProperty("MetalPluginName", "NativeAdrenoMetal") ||
-        !accel->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice")) {
+        !accel->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice") ||
+        !accel->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer")) {
         OSSafeReleaseNULL(accel);
         return kIOReturnNoResources;
     }
@@ -2132,7 +2138,11 @@ extern "C" void tb710fu_a750_start(void)
 
 extern "C" void native_adreno_display_fence_wait(void)
 {
-    __atomic_store_n(&gDcvsDisplayWaitMach, mach_absolute_time(), __ATOMIC_RELAXED);
+    const uint64_t now = mach_absolute_time();
+    const uint64_t prev = __atomic_exchange_n(&gDcvsDisplayWaitMach, now, __ATOMIC_RELAXED);
+    uint64_t gapNs = 0;
+    if (now > prev) absolutetime_to_nanoseconds(now - prev, &gapNs);
+    if (!prev || gapNs > 120000000ull) tb710fu_interaction_started(now);
 }
 
 extern "C" int tb710fu_a750_temp_deci_c(void)

@@ -1,0 +1,115 @@
+Subject: [TB710FU tests] Verify viewport reuse after the PL190 PM4 test patch
+
+Origin-Commit: breezeczz/UniXNU-caihong@cc0a82ec2bb4796e007ac712348a45fdab13546a
+Upstream-Ref: UniXNU/NativeMetal@aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9
+
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -1136,6 +1136,32 @@
+                 NM_PM4_EMIT_FLAG_NO_RELOC_TABLES | (ib2 ? NM_PM4_EMIT_FLAG_GMEM_IB2 : 0u)};
+             NmPm4SegmentedResult result{};
+             assert(nm_pm4_a740_emit_batch(blob.data(), blob.size(), as_gen, &config, &result) == NM_EMIT_OK);
++            // PL191: inspect every replayed IB2 call, excluding descriptor patches.
++            if (expect_gmem && barriers == 2u) {
++                assert(result.segment_count == 1u);
++                unsigned viewports = 0, scissors = 0;
++                for (uint32_t i = 0; i < result.ib2_patch_count; ++i) {
++                    const auto &p = result.ib2_patches[i];
++                    assert(p.ib1_word_offset && p.ib1_word_offset < result.word_count);
++                    const auto hdr = result.words[p.ib1_word_offset - 1u];
++                    if ((hdr >> 28) != 7u || ((hdr >> 16) & 127u) != CP_INDIRECT_BUFFER) continue;
++                    assert(uint64_t(p.ib2_word_offset) + p.ib2_word_count <= result.ib2_word_count);
++                    for (auto [reg, value] : extract_reg_writes(result.ib2_words + p.ib2_word_offset,
++                                                                 p.ib2_word_count)) {
++                        if (reg == GRAS_CL_VIEWPORT_XOFFSET(A7XX, 0).reg) ++viewports;
++                        if (reg == GRAS_SC_SCREEN_SCISSOR_TL(A7XX, 0).reg) {
++                            const auto n = scissors % draws;
++                            const auto tl = GRAS_SC_SCREEN_SCISSOR_TL(A7XX, 0,
++                                .x = (n * 47) % 2700, .y = (n * 23) % 1700);
++                            assert(value == tl.value);
++                            ++scissors;
++                        }
++                    }
++                }
++                printf("PL191 IB2 viewports=%u scissors=%u dwords=%u\n",
++                       viewports, scissors, result.ib2_word_count);
++                assert(viewports == 10 && scissors == 10 * draws);
++            }
+             nm_pm4_a740_result_free(&result);
+             NmPm4PassEmitStats stats{};
+             nm_pm4_a740_get_pass_emit_stats(&stats);
+@@ -1157,6 +1183,74 @@
+         check_route(a750, 500, 480, 2, 3, true, false, true, true, false);
+         check_route(NM_ADRENO740_CHIP_ID, 500, 480, 2, 3, true, false, true, false, false);
+         puts("PL190 linear composition checks passed");
++    }
++    // PL191: only screen scissor changes can reuse slot-zero viewport state.
++    {
++        auto check_scissor = [&](uint32_t chip, NmViewportScissorPayload next,
++                                 unsigned expected_vp, unsigned expected_sc, bool invalid = false,
++                                 bool depth = false) {
++            auto begin = cmds[0];
++            if (!depth) {
++                auto color_only = rp;
++                color_only.has_depth_stencil = 0;
++                color_only.depth_stencil = {};
++                begin.payload_offset = push_pod(color_only).first;
++                begin.resource_count = 1;
++            }
++            auto update = cmds[2];
++            update.payload_offset = push_pod(next).first;
++            auto blob = build_batch(as_gen, {begin, cmds[1], cmds[2], cmds[11],
++                                            update, cmds[11], cmds[13]}, ress, {}, {}, payload);
++            NmPm4EmitConfig conf{8192, 256, 1024, 128, chip, NM_PM4_EMIT_FLAG_NO_RELOC_TABLES};
++            NmPm4SegmentedResult result{};
++            const auto status = nm_pm4_a740_emit_batch(blob.data(), blob.size(), as_gen, &conf, &result);
++            if (invalid) {
++                assert(status == NM_EMIT_ERR_INVALID_ARGUMENT);
++            } else {
++                assert(status == NM_EMIT_OK);
++                unsigned viewport_writes = 0, scissor_writes = 0;
++                uint32_t last_tl = 0, last_br = 0;
++                for (auto [reg, val] : extract_reg_writes(result.words, result.word_count)) {
++                    if (reg == GRAS_CL_VIEWPORT_XOFFSET(A7XX, 0).reg) ++viewport_writes;
++                    if (reg == GRAS_SC_SCREEN_SCISSOR_TL(A7XX, 0).reg) {
++                        ++scissor_writes;
++                        last_tl = val;
++                    }
++                    if (reg == GRAS_SC_SCREEN_SCISSOR_BR(A7XX, 0).reg) last_br = val;
++                }
++                // The pass prologue emits one default viewport/scissor pair first.
++                assert(viewport_writes == 1u + expected_vp && scissor_writes == 1u + expected_sc);
++                const bool empty = next.scissor_w == 0u || next.scissor_h == 0u;
++                const auto tl = GRAS_SC_SCREEN_SCISSOR_TL(A7XX, 0,
++                    .x = empty ? 1u : next.scissor_x, .y = empty ? 1u : next.scissor_y);
++                const auto br = GRAS_SC_SCREEN_SCISSOR_BR(A7XX, 0,
++                    .x = empty ? 0u : next.scissor_x + next.scissor_w - 1u,
++                    .y = empty ? 0u : next.scissor_y + next.scissor_h - 1u);
++                assert(last_tl == tl.value && last_br == br.value);
++            }
++            nm_pm4_a740_result_free(&result);
++        };
++        auto rect = vp;
++        rect.scissor_x = 31;
++        rect.scissor_w = 128;
++        check_scissor(NM_ADRENO750_CHIP_ID, rect, 1, 2);
++        check_scissor(NM_ADRENO740_CHIP_ID, rect, 2, 2);
++        check_scissor(NM_ADRENO750_CHIP_ID, rect, 2, 2, false, true);
++        check_scissor(NM_ADRENO750_CHIP_ID, vp, 1, 1);
++        auto changed = rect;
++        changed.znear = 0.25f;
++        check_scissor(NM_ADRENO750_CHIP_ID, changed, 2, 2);
++        changed = rect;
++        changed.flags ^= NM_VIEWPORT_FLAG_DEPTH_CLIP_NEG1_TO_1;
++        check_scissor(NM_ADRENO750_CHIP_ID, changed, 2, 2);
++        changed = rect;
++        changed.guardband_vert = 1;
++        check_scissor(NM_ADRENO750_CHIP_ID, changed, 2, 2);
++        rect.scissor_w = 0;
++        check_scissor(NM_ADRENO750_CHIP_ID, rect, 1, 2);
++        rect.scissor_w = 512;
++        check_scissor(NM_ADRENO750_CHIP_ID, rect, 0, 0, true);
++        puts("PL191 scissor checks passed");
+     }
+     // Negative 1: Unmatched GMEM BEGIN_PASS (no END_PASS) rejected strictly (Contract 3)
+     {
